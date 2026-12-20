@@ -14,7 +14,8 @@ import httpx
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-DELETION_RATIO_SQL = (ROOT / "tests/fixtures/invoice_deletion_ratio.sql").read_text()
+EXAMPLE_CONFIG = yaml.safe_load((ROOT / "config/example.yaml").read_text())
+DELETION_RATIO_SQL = EXAMPLE_CONFIG["queries"][0]["sql"]
 
 
 def current_utc_month() -> str:
@@ -103,15 +104,21 @@ def running_service(config_path: Path) -> Iterator[str]:
             process.wait(timeout=5)
 
 
+@contextmanager
+def running_client(config_path: Path) -> Iterator[httpx.Client]:
+    with running_service(config_path) as base_url, httpx.Client(
+        base_url=base_url, trust_env=False
+    ) as client:
+        yield client
+
+
 def test_invoice_deletion_ratio_is_published(tmp_path: Path) -> None:
     database = tmp_path / "source.db"
     config_path = tmp_path / "config.yaml"
     create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
     write_config(database, config_path)
 
-    with running_service(config_path) as base_url, httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with running_client(config_path) as client:
         response = client.get("/api/v1/queries/invoice-deletion-ratio")
 
     assert response.status_code == 200
@@ -128,14 +135,34 @@ def test_zero_denominator_returns_zero(tmp_path: Path) -> None:
     create_invoice_database(database, valid_amounts=[], deleted_amounts=[])
     write_config(database, config_path)
 
-    with running_service(config_path) as base_url, httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with running_client(config_path) as client:
         response = client.get("/api/v1/queries/invoice-deletion-ratio")
 
     assert response.status_code == 200
     assert response.json() == {
         "value": 0.0,
+        "unit": "percent",
+        "period": current_utc_month(),
+    }
+
+
+def test_ratio_rounds_to_two_decimals_and_ignores_other_utc_months(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[7], deleted_amounts=[2])
+    with sqlite3.connect(database) as connection:
+        connection.execute("INSERT INTO invoice VALUES ('1000', '2000-01-15')")
+        connection.execute("INSERT INTO invoice2 VALUES ('1000', '2000-01-15')")
+    write_config(database, config_path)
+
+    with running_client(config_path) as client:
+        response = client.get("/api/v1/queries/invoice-deletion-ratio")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "value": 22.22,
         "unit": "percent",
         "period": current_utc_month(),
     }
@@ -151,9 +178,7 @@ def test_multiple_published_queries_are_independently_available(tmp_path: Path) 
         additional_queries=[{"id": "fixed-ratio", "sql": "SELECT 50.0"}],
     )
 
-    with running_service(config_path) as base_url, httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with running_client(config_path) as client:
         fixed_response = client.get("/api/v1/queries/fixed-ratio")
         deletion_response = client.get("/api/v1/queries/invoice-deletion-ratio")
 
@@ -169,9 +194,7 @@ def test_unknown_published_query_returns_a_sanitized_404(tmp_path: Path) -> None
     create_invoice_database(database, valid_amounts=[], deleted_amounts=[])
     write_config(database, config_path)
 
-    with running_service(config_path) as base_url, httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with running_client(config_path) as client:
         response = client.get("/api/v1/queries/not-configured")
 
     assert response.status_code == 404
@@ -189,9 +212,7 @@ def test_documentation_and_health_endpoints_are_public(tmp_path: Path) -> None:
     create_invoice_database(database, valid_amounts=[], deleted_amounts=[])
     write_config(database, config_path)
 
-    with running_service(config_path) as base_url, httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with running_client(config_path) as client:
         health_response = client.get("/healthz")
         docs_response = client.get("/docs")
         openapi_response = client.get("/openapi.json")
@@ -203,7 +224,7 @@ def test_documentation_and_health_endpoints_are_public(tmp_path: Path) -> None:
     assert "/api/v1/queries/{query_id}" in openapi_response.json()["paths"]
 
 
-def test_supplied_database_returns_the_historical_result_without_modification(
+def test_source_database_returns_the_expected_result_without_modification(
     tmp_path: Path,
 ) -> None:
     database = ROOT / "tests/fixtures/extend.db"
@@ -211,9 +232,7 @@ def test_supplied_database_returns_the_historical_result_without_modification(
     write_config(database, config_path)
     hash_before = hashlib.sha256(database.read_bytes()).hexdigest()
 
-    with running_service(config_path) as base_url, httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with running_client(config_path) as client:
         response = client.get("/api/v1/queries/invoice-deletion-ratio")
 
     assert response.status_code == 200

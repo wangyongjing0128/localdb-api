@@ -1,6 +1,5 @@
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import FastAPI
@@ -41,15 +40,13 @@ def create_app(settings: Settings) -> FastAPI:
         database_uri = settings.database.path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(database_uri, uri=True)) as connection:
             connection.execute("PRAGMA query_only = ON")
-            row = connection.execute(sql).fetchone()
+            row = connection.execute(
+                f"SELECT ({sql}) AS value, strftime('%Y-%m', 'now') AS period"
+            ).fetchone()
 
         if row is None:
             raise RuntimeError("Published Query returned no result")
 
-        return QueryResponse(
-            value=float(row[0]),
-            unit="percent",
-            period=datetime.now(timezone.utc).strftime("%Y-%m"),
-        )
+        return QueryResponse(value=float(row[0]), unit="percent", period=row[1])
 
     return app
