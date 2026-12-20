@@ -4,7 +4,7 @@ from pathlib import Path
 import uvicorn
 
 from localdb_api.app import create_app
-from localdb_api.config import load_settings
+from localdb_api.config import load_validated_settings
 
 
 def main() -> None:
@@ -14,7 +14,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
-    settings = load_settings(args.config)
+    settings = load_validated_settings(args.config)
     uvicorn.run(create_app(settings), host=args.host, port=args.port)
 
 

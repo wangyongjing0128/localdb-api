@@ -15,7 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG = yaml.safe_load((ROOT / "config/example.yaml").read_text())
-DELETION_RATIO_SQL = EXAMPLE_CONFIG["queries"][0]["sql"]
+INVOICE_DELETION_RATIO_SQL = EXAMPLE_CONFIG["queries"][0]["sql"]
 
 
 def current_utc_month() -> str:
@@ -44,7 +44,7 @@ def write_config(
     config_path: Path,
     additional_queries: list[dict[str, str]] | None = None,
 ) -> None:
-    queries = [{"id": "invoice-deletion-ratio", "sql": DELETION_RATIO_SQL}]
+    queries = [{"id": "invoice-deletion-ratio", "sql": INVOICE_DELETION_RATIO_SQL}]
     queries.extend(additional_queries or [])
     config_path.write_text(
         yaml.safe_dump({"database": {"path": str(database)}, "queries": queries})
@@ -228,6 +228,21 @@ def test_unknown_published_query_returns_a_sanitized_404(tmp_path: Path) -> None
     }
 
 
+def test_unknown_route_uses_the_sanitized_error_contract(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[], deleted_amounts=[])
+    write_config(database, config_path)
+
+    with running_client(config_path) as client:
+        response = client.get("/not-a-route")
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": {"code": "not_found", "message": "Not Found"}
+    }
+
+
 def test_documentation_and_health_endpoints_are_public(tmp_path: Path) -> None:
     database = tmp_path / "source.db"
     config_path = tmp_path / "config.yaml"
@@ -324,10 +339,11 @@ def test_unexpected_failure_returns_a_sanitized_500(tmp_path: Path) -> None:
 def test_unavailable_source_database_returns_a_sanitized_503(tmp_path: Path) -> None:
     database = tmp_path / "source.db"
     config_path = tmp_path / "config.yaml"
+    log_path = tmp_path / "service.log"
     create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
     write_config(database, config_path)
 
-    with running_client(config_path) as client:
+    with running_client(config_path, log_path) as client:
         database.rename(tmp_path / "unavailable.db")
         response = client.get("/api/v1/queries/invoice-deletion-ratio")
 
@@ -337,6 +353,28 @@ def test_unavailable_source_database_returns_a_sanitized_503(tmp_path: Path) -> 
             "code": "database_unavailable",
             "message": "Source Database temporarily unavailable",
         }
+    }
+    assert str(database) not in response.text
+    assert "Traceback" not in response.text
+    log_output = log_path.read_text()
+    assert "Source Database query failed" in log_output
+    assert "OperationalError" in log_output
+
+
+def test_permanent_sqlite_failure_returns_a_sanitized_500(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    write_config(database, config_path)
+
+    with running_client(config_path) as client:
+        with sqlite3.connect(database) as connection:
+            connection.execute("DROP TABLE invoice2")
+        response = client.get("/api/v1/queries/invoice-deletion-ratio")
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "error": {"code": "internal_error", "message": "Internal server error"}
     }
     assert str(database) not in response.text
     assert "Traceback" not in response.text
@@ -359,4 +397,11 @@ def test_locked_source_database_times_out_with_503(tmp_path: Path) -> None:
             blocker.close()
 
     assert response.status_code == 503
-    assert response.json()["error"]["code"] == "database_unavailable"
+    assert response.json() == {
+        "error": {
+            "code": "database_unavailable",
+            "message": "Source Database temporarily unavailable",
+        }
+    }
+    assert str(database) not in response.text
+    assert "Traceback" not in response.text

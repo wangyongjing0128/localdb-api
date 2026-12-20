@@ -32,6 +32,16 @@ def read_only_sqlite_authorizer(
 class DatabaseSettings(BaseModel):
     path: Path
 
+    def connect_read_only(self) -> sqlite3.Connection:
+        database_uri = self.path.resolve().as_uri() + "?mode=ro"
+        connection = sqlite3.connect(database_uri, uri=True, timeout=2.0)
+        try:
+            connection.execute("PRAGMA query_only = ON")
+        except Exception:
+            connection.close()
+            raise
+        return connection
+
 
 class PublishedQuery(BaseModel):
     id: str
@@ -43,6 +53,11 @@ class PublishedQuery(BaseModel):
         if not value.strip():
             raise ValueError("Published Query SQL must not be empty")
         return value
+
+    @property
+    def executable_sql(self) -> str:
+        statement = self.sql.strip().removesuffix(";")
+        return f"SELECT ({statement}) AS value, strftime('%Y-%m', 'now') AS period"
 
 
 class Settings(BaseModel):
@@ -57,13 +72,21 @@ class Settings(BaseModel):
         return self
 
 
-def load_settings(path: Path) -> Settings:
+def load_validated_settings(path: Path) -> Settings:
     settings = Settings.model_validate(yaml.safe_load(path.read_text()))
-    database_uri = settings.database.path.resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(database_uri, uri=True)) as connection:
-        connection.execute("PRAGMA query_only = ON")
-        connection.execute("SELECT 1").fetchone()
-        connection.set_authorizer(read_only_sqlite_authorizer)
-        for query in settings.queries:
-            connection.execute("EXPLAIN " + query.sql).fetchall()
+    try:
+        with closing(settings.database.connect_read_only()) as connection:
+            connection.execute("PRAGMA schema_version").fetchone()
+            connection.set_authorizer(read_only_sqlite_authorizer)
+            for query in settings.queries:
+                try:
+                    connection.execute("EXPLAIN " + query.executable_sql).fetchall()
+                except sqlite3.Error as error:
+                    raise ValueError(
+                        f"Invalid Published Query {query.id!r}: {error}"
+                    ) from error
+    except sqlite3.Error as error:
+        raise ValueError(
+            f"Invalid Source Database {settings.database.path}: {error}"
+        ) from error
     return settings

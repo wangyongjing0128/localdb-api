@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-DELETION_RATIO_SQL = yaml.safe_load((ROOT / "config/example.yaml").read_text())[
+INVOICE_DELETION_RATIO_SQL = yaml.safe_load((ROOT / "config/example.yaml").read_text())[
     "queries"
 ][0]["sql"]
 
@@ -20,7 +20,7 @@ def write_queries_config(
     )
 
 
-def write_config(database: Path, config_path: Path, sql: str = DELETION_RATIO_SQL) -> None:
+def write_config(database: Path, config_path: Path, sql: str = INVOICE_DELETION_RATIO_SQL) -> None:
     write_queries_config(
         database,
         config_path,
@@ -64,7 +64,9 @@ def test_missing_source_database_is_rejected_at_startup(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     write_config(tmp_path / "missing.db", config_path)
 
-    assert_startup_rejected(config_path)
+    output = assert_startup_rejected(config_path)
+
+    assert "missing.db" in output
 
 
 def test_duplicate_published_query_ids_are_rejected_at_startup(tmp_path: Path) -> None:
@@ -80,7 +82,9 @@ def test_duplicate_published_query_ids_are_rejected_at_startup(tmp_path: Path) -
         ],
     )
 
-    assert_startup_rejected(config_path)
+    output = assert_startup_rejected(config_path)
+
+    assert "unique" in output
 
 
 def test_empty_sql_is_rejected_at_startup(tmp_path: Path) -> None:
@@ -89,7 +93,9 @@ def test_empty_sql_is_rejected_at_startup(tmp_path: Path) -> None:
     sqlite3.connect(database).close()
     write_config(database, config_path, sql="  \n  ")
 
-    assert_startup_rejected(config_path)
+    output = assert_startup_rejected(config_path)
+
+    assert "must not be empty" in output
 
 
 def test_multiple_sql_statements_are_rejected_at_startup(tmp_path: Path) -> None:
@@ -98,7 +104,9 @@ def test_multiple_sql_statements_are_rejected_at_startup(tmp_path: Path) -> None
     sqlite3.connect(database).close()
     write_config(database, config_path, sql="SELECT 1; SELECT 2")
 
-    assert_startup_rejected(config_path)
+    output = assert_startup_rejected(config_path)
+
+    assert "invoice-deletion-ratio" in output
 
 
 def test_write_sql_is_rejected_at_startup(tmp_path: Path) -> None:
@@ -108,4 +116,31 @@ def test_write_sql_is_rejected_at_startup(tmp_path: Path) -> None:
         connection.execute("CREATE TABLE invoice (gross_amount TEXT)")
     write_config(database, config_path, sql="DELETE FROM invoice")
 
-    assert_startup_rejected(config_path)
+    output = assert_startup_rejected(config_path)
+
+    assert "invoice-deletion-ratio" in output
+
+
+def test_sql_invalid_in_the_execution_contract_is_rejected_at_startup(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE invoice (gross_amount TEXT)")
+    write_config(database, config_path, sql="SELECT 1; -- trailing comment")
+
+    output = assert_startup_rejected(config_path)
+
+    assert "invoice-deletion-ratio" in output
+
+
+def test_non_sqlite_source_database_is_rejected_at_startup(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    database.write_bytes(b"not a SQLite database")
+    write_config(database, config_path, sql="SELECT 1")
+
+    output = assert_startup_rejected(config_path)
+
+    assert "not a database" in output
