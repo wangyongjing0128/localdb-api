@@ -32,7 +32,7 @@ def read_only_sqlite_authorizer(
 class DatabaseSettings(BaseModel):
     path: Path
 
-    def connect_read_only(self, timeout: float = 2.0) -> sqlite3.Connection:
+    def connect_read_only(self, *, timeout: float) -> sqlite3.Connection:
         database_uri = self.path.resolve().as_uri() + "?mode=ro"
         connection = sqlite3.connect(database_uri, uri=True, timeout=timeout)
         try:
@@ -90,7 +90,11 @@ class Settings(BaseModel):
 def load_validated_settings(path: Path) -> Settings:
     settings = Settings.model_validate(yaml.safe_load(path.read_text()))
     try:
-        with closing(settings.database.connect_read_only()) as connection:
+        with closing(
+            settings.database.connect_read_only(
+                timeout=settings.runtime.query_timeout_seconds
+            )
+        ) as connection:
             connection.execute("PRAGMA schema_version").fetchone()
             connection.set_authorizer(read_only_sqlite_authorizer)
             for query in settings.queries:

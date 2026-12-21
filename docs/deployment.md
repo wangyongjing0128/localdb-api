@@ -2,7 +2,7 @@
 
 This release supports a **single Query API container on a Linux x86_64 host**. The image contains Python 3.12.11 on a pinned slim base, hash-locked Python dependencies, and the application. It runs as UID/GID `10001` with one Uvicorn process. Deployment YAML and Source Databases are never copied into the image.
 
-The container is not a public entrypoint. Docker publishes it on host loopback only, and the host's existing Nginx instance provides the public HTTPS endpoint. This release does not provide automatic server deployment, Kubernetes resources, high availability, or ARM/multi-architecture images.
+The container is not a public entrypoint. On the supported Linux hosts, Compose uses host networking and starts Uvicorn on `127.0.0.1` only; there is no Docker port publishing or container bridge in the request path. The host's existing Nginx instance connects over loopback and provides the public HTTPS endpoint. This preserves Uvicorn's loopback-only proxy trust without exposing a non-loopback listener. This release does not provide automatic server deployment, Kubernetes resources, high availability, or ARM/multi-architecture images.
 
 ## 1. Prerequisites, release selection, and image verification
 
@@ -50,17 +50,18 @@ For an independent pre-deployment check of that pulled image, run the establishe
 python3 tests/container_smoke.py "$IMAGE"
 ```
 
-It starts a real container with mounted YAML and live WAL storage and checks non-root execution, denied writes, and Published Query HTTP responses. Anonymous retrieval is sufficient when the GHCR package is public; no registry login or local image build is part of deployment. The checked-in Compose file pins the matching explicit `0.1.0` image tag, so upgrades and rollbacks require editing that tag deliberately.
+It runs the checked-in Compose deployment with a temporary image override, mounted YAML directory, and live WAL storage. It checks non-root execution, denied writes, host networking with a loopback-only application, atomically replaced YAML after an ordinary restart, distinct forwarded-client rate-limit buckets, and Published Query HTTP responses. Anonymous retrieval is sufficient when the GHCR package is public; no registry login or local image build is part of deployment. The checked-in Compose file pins the matching explicit `0.1.0` image tag, so upgrades and rollbacks require editing that tag deliberately.
 
 ## 2. Configure the Query API
 
-Create a deployment-only YAML file from the supplied example:
+Create a deployment-only configuration directory and YAML file from the supplied example. The setgid directory makes replacement files inherit the container's read group:
 
 ```bash
-cp config/example.yaml config.yaml
+sudo install -d -o "$(id -un)" -g 10001 -m 2750 deployment-config
+cp config/example.yaml deployment-config/config.yaml
 ```
 
-Edit `config.yaml` and set the **container-visible** Source Database path:
+Edit `deployment-config/config.yaml` and set the **container-visible** Source Database path:
 
 ```yaml
 database:
@@ -69,12 +70,14 @@ database:
 
 Keep each Published Query identifier and fixed, read-only SQL deliberate and reviewed. `/data` is the container mount point, not the host directory. The example publishes `invoice-deletion-ratio`; other host paths or SQL are not embedded in the image. Configuration changes take effect only on a container restart.
 
-Allow the container's group to read the YAML without making it writable:
+Allow the container's group to read the YAML without making it writable, and preserve that mode when an editor replaces the file:
 
 ```bash
-sudo chown root:10001 config.yaml
-sudo chmod 0640 config.yaml
+sudo chgrp 10001 deployment-config/config.yaml
+chmod 0640 deployment-config/config.yaml
 ```
+
+Compose mounts the whole `deployment-config` directory read-only, not a single YAML inode. Therefore an editor that writes a temporary file and atomically renames it over `config.yaml` is still visible after `docker compose restart query-api`; no container recreation is needed. Keep the directory setgid (`2750`) and verify that replacement YAML remains group `10001` and mode `0640` (an editor run with `umask 027` is suitable). The `:ro` mount prevents the container from changing either YAML or its directory.
 
 ## 3. Mount Source Database, WAL, and shared-memory storage
 
@@ -113,13 +116,13 @@ Create `.env` next to `compose.yaml`:
 
 ```dotenv
 LOCALDB_API_HOST_PORT=8000
-LOCALDB_API_CONFIG=./config.yaml
+LOCALDB_API_CONFIG_DIR=./deployment-config
 LOCALDB_API_DATA_DIR=/srv/localdb-data
 ```
 
-Use the actual absolute host directory for `LOCALDB_API_DATA_DIR`. Compose mounts `./config.yaml` relative to the Compose project directory.
+Use the actual absolute host directory for `LOCALDB_API_DATA_DIR`. Compose mounts `./deployment-config` relative to the Compose project directory.
 
-The checked-in port mapping is `127.0.0.1:${LOCALDB_API_HOST_PORT:-8000}:8000`. Thus the default is **127.0.0.1:8000**, and setting `LOCALDB_API_HOST_PORT` changes only the host port. Do not prepend `0.0.0.0`, a LAN address, or a public address. Uvicorn listens on container port `8000`; the loopback-only Docker mapping is what prevents direct public access.
+Compose sets `network_mode: host` and starts Uvicorn with `--host 127.0.0.1 --port ${LOCALDB_API_HOST_PORT:-8000}`. Thus the default is **127.0.0.1:8000**, and setting `LOCALDB_API_HOST_PORT` changes the loopback port without adding a non-loopback listener. Host networking is deliberately limited to the supported Linux deployment; do not replace it with a bridge port mapping or change the application host to `0.0.0.0`, a LAN address, or a public address. With this configuration Nginx's immediate peer is loopback, exactly matching Uvicorn's explicitly configured proxy trust.
 
 Before startup, check whether the selected host port is occupied:
 
@@ -127,9 +130,9 @@ Before startup, check whether the selected host port is occupied:
 ss -ltn '( sport = :8000 )'
 ```
 
-If it is occupied, choose an unused port such as `18000`, update `LOCALDB_API_HOST_PORT`, use that port in the Nginx `proxy_pass`, and substitute it in the loopback health commands below. A Docker bind error such as `address already in use` means startup did not succeed; do not expose another interface to work around it.
+If it is occupied, choose an unused port such as `18000`, update `LOCALDB_API_HOST_PORT`, use that port in the Nginx `proxy_pass`, and substitute it in the loopback health commands below. A Uvicorn bind error such as `address already in use` means startup did not succeed; do not expose another interface to work around it.
 
-Review the resolved mounts and loopback mapping without displaying YAML SQL:
+Review the resolved mounts, host networking, and loopback listener without displaying YAML SQL:
 
 ```bash
 docker compose config
@@ -163,7 +166,7 @@ The Compose service also has a read-only root filesystem, a small writable `/tmp
 
 Merge [`docs/deployment/nginx.conf.example`](deployment/nginx.conf.example) into the `server` block that **already terminates HTTPS** for the public hostname. If the host port was changed, update only the loopback port in `proxy_pass` to match.
 
-The snippet preserves request URIs, appends `$proxy_add_x_forwarded_for`, and forwards the scheme. Query API accepts forwarded client addresses only from its immediate loopback proxy hop. Keep the application port loopback-only so external clients cannot bypass Nginx or spoof a trusted proxy hop.
+The snippet preserves request URIs, appends `$proxy_add_x_forwarded_for`, and forwards the scheme. With Compose host networking, Nginx connects to Uvicorn from `127.0.0.1`; Query API accepts forwarded client addresses only from that immediate loopback proxy hop. The appended rightmost address keeps a client-supplied prefix from selecting another rate-limit bucket. Keep the application bound to loopback so external clients cannot bypass Nginx or establish a trusted proxy hop.
 
 Validate the resulting configuration with the existing Nginx installation and use the host's normal operator-controlled reload process, for example:
 
@@ -184,7 +187,7 @@ A single-instance upgrade briefly interrupts service; no high-availability behav
    ```bash
    docker compose images
    cp compose.yaml compose.yaml.pre-upgrade
-   cp config.yaml config.yaml.pre-upgrade
+   cp deployment-config/config.yaml deployment-config/config.yaml.pre-upgrade
    ```
 
 2. Edit `compose.yaml` and replace the explicit `ghcr.io/wangyongjing0128/localdb-api:0.1.0` tag with the reviewed new version. Never use `latest`. Make any version-specific YAML changes separately.
@@ -210,7 +213,7 @@ If the new version fails verification:
 
    ```bash
    cp compose.yaml.pre-upgrade compose.yaml
-   cp config.yaml.pre-upgrade config.yaml
+   cp deployment-config/config.yaml.pre-upgrade deployment-config/config.yaml
    ```
 
 2. Recreate the service with the previous version. If the old image was removed, `docker compose pull` retrieves the same explicit tag before startup.
@@ -229,7 +232,7 @@ If the new version fails verification:
 
 ## Maintainer container and release verification
 
-On ordinary pushes and pull requests, GitHub Actions builds the `linux/amd64` image after the Python tests and runs `tests/container_smoke.py`. The smoke test starts the real container with host-mounted YAML and a live WAL-mode Source Database, checks UID/GID `10001`, denied writes and unchanged storage, verifies one application process, and exercises initial and externally updated results through the public HTTP API.
+On ordinary pushes and pull requests, GitHub Actions validates the checked-in Compose file, builds the `linux/amd64` image after the Python tests, and runs `tests/container_smoke.py`. The smoke test starts the real Compose service with host networking, a loopback-only application, a host-mounted YAML directory, and a live WAL-mode Source Database. It checks UID/GID `10001`, the setgid/group-only host permission recipe, denied writes and unchanged storage, atomically replaced YAML after restart, one application process, distinct forwarded-client rate-limit buckets, and initial and externally updated results through the public HTTP API.
 
 A version-tag release repeats the tests and local image smoke check before GHCR publication. After the push, a separate job with no registry credentials pulls the explicit public version and repeats the artifact checks and HTTP smoke test. See [Publishing a versioned GHCR release](releasing.md) for the maintainer procedure, one-time package visibility step, and required green checks. Neither workflow deploys to a user server.
 

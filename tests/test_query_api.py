@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier
 from typing import Iterator
 
 import httpx
@@ -74,6 +75,17 @@ def non_loopback_ipv4_address() -> str:
     return address
 
 
+def resident_memory_bytes(process: subprocess.Popen[str]) -> int:
+    try:
+        status = Path(f"/proc/{process.pid}/status").read_text()
+    except FileNotFoundError:
+        pytest.skip("Process memory accounting requires Linux procfs")
+    for line in status.splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    raise AssertionError("The service process did not report its resident memory")
+
+
 @contextmanager
 def running_service(
     config_path: Path,
@@ -81,7 +93,7 @@ def running_service(
     *,
     host: str = "127.0.0.1",
     connect_host: str | None = None,
-) -> Iterator[str]:
+) -> Iterator[tuple[str, subprocess.Popen[str]]]:
     port = available_port()
     log_handle = log_path.open("w") if log_path is not None else None
     process = subprocess.Popen(
@@ -118,7 +130,7 @@ def running_service(
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Service did not become healthy within 10 seconds")
                 time.sleep(0.05)
-        yield base_url
+        yield base_url, process
     finally:
         process.terminate()
         try:
@@ -140,7 +152,9 @@ def running_client(
 ) -> Iterator[httpx.Client]:
     with running_service(
         config_path, log_path, host=host, connect_host=connect_host
-    ) as base_url, httpx.Client(base_url=base_url, trust_env=False) as client:
+    ) as (base_url, _process), httpx.Client(
+        base_url=base_url, trust_env=False
+    ) as client:
         yield client
 
 
@@ -498,6 +512,50 @@ def test_per_ip_rate_limit_returns_a_sanitized_429(tmp_path: Path) -> None:
     assert "Traceback" not in limited_response.text
 
 
+def test_expired_client_rate_limit_state_does_not_accumulate(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    write_config(
+        database,
+        config_path,
+        runtime={"rate_limit_requests": 1, "rate_limit_window_seconds": 0.05},
+    )
+
+    with running_service(config_path, tmp_path / "service.log") as (
+        base_url,
+        process,
+    ), httpx.Client(base_url=base_url, trust_env=False) as client:
+
+        def exercise_client_batch(batch: int) -> None:
+            for index in range(2000):
+                client_ip = f"10.{batch}.{index // 255}.{index % 255 + 1}"
+                response = client.get(
+                    "/api/v1/queries/invoice-deletion-ratio",
+                    headers={"X-Forwarded-For": client_ip},
+                )
+                assert response.status_code == 200
+            time.sleep(0.1)
+            # A fresh request after the window expires must retire inactive clients.
+            response = client.get(
+                "/api/v1/queries/invoice-deletion-ratio",
+                headers={"X-Forwarded-For": f"10.{batch}.255.254"},
+            )
+            assert response.status_code == 200
+
+        exercise_client_batch(1)
+        baseline_memory = resident_memory_bytes(process)
+        for batch in range(2, 7):
+            exercise_client_batch(batch)
+        final_memory = resident_memory_bytes(process)
+
+    allowance = 2 * 1024 * 1024
+    assert final_memory <= baseline_memory + allowance, (
+        "Retired client histories accumulated in the long-running service: "
+        f"RSS grew from {baseline_memory} to {final_memory} bytes"
+    )
+
+
 def test_local_proxy_uses_the_client_address_appended_by_nginx(
     tmp_path: Path,
 ) -> None:
@@ -610,30 +668,30 @@ def test_concurrency_limit_rejects_work_when_database_slots_are_full(
     write_config(
         database,
         config_path,
-        additional_queries=[
-            {"id": "slow-query", "sql": slow_sql},
-            {"id": "fast-query", "sql": "SELECT 42.0"},
-        ],
+        additional_queries=[{"id": "slow-query", "sql": slow_sql}],
         runtime={
             "cache_ttl_seconds": 0,
             "rate_limit_requests": 10,
             "max_concurrent_queries": 1,
-            "query_timeout_seconds": 0.5,
+            "query_timeout_seconds": 10,
         },
     )
 
     with running_client(config_path) as client:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            slow_future = pool.submit(
-                client.get, "/api/v1/queries/slow-query", timeout=5.0
-            )
-            time.sleep(0.1)
-            saturated_response = client.get(
-                "/api/v1/queries/fast-query", timeout=5.0
-            )
-            slow_future.result(timeout=5.0)
+        start_together = Barrier(2)
 
-    assert saturated_response.status_code == 503
+        def execute_slow_query() -> httpx.Response:
+            start_together.wait(timeout=5)
+            return client.get("/api/v1/queries/slow-query", timeout=15.0)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(execute_slow_query) for _ in range(2)]
+            responses = [future.result(timeout=20) for future in futures]
+
+    assert sorted(response.status_code for response in responses) == [200, 503]
+    saturated_response = next(
+        response for response in responses if response.status_code == 503
+    )
     assert saturated_response.json() == {
         "error": {
             "code": "database_unavailable",
