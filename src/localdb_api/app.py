@@ -1,7 +1,11 @@
 import logging
+import math
 import sqlite3
+import time
+from collections import deque
 from contextlib import closing
 from http import HTTPStatus
+from threading import BoundedSemaphore, Lock
 from typing import Literal
 
 from fastapi import FastAPI, Request
@@ -19,6 +23,7 @@ TRANSIENT_SQLITE_ERROR_CODES = frozenset(
         sqlite3.SQLITE_LOCKED,
         sqlite3.SQLITE_CANTOPEN,
         sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_INTERRUPT,
     }
 )
 
@@ -43,6 +48,11 @@ class QueryResponse(BaseModel):
 def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(title="LocalDB API")
     queries = {query.id: query.executable_sql for query in settings.queries}
+    cache: dict[str, tuple[float, QueryResponse]] = {}
+    cache_lock = Lock()
+    request_history: dict[str, deque[float]] = {}
+    rate_limit_lock = Lock()
+    query_slots = BoundedSemaphore(settings.runtime.max_concurrent_queries)
 
     @app.exception_handler(StarletteHTTPException)
     def http_error(_request: Request, error: StarletteHTTPException) -> JSONResponse:
@@ -63,27 +73,74 @@ def create_app(settings: Settings) -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/api/v1/queries/{query_id}", response_model=QueryResponse)
-    def execute_query(query_id: str) -> QueryResponse | JSONResponse:
+    def execute_query(request: Request, query_id: str) -> QueryResponse | JSONResponse:
+        client_ip = request.client.host if request.client is not None else "unknown"
+        now = time.monotonic()
+        with rate_limit_lock:
+            history = request_history.setdefault(client_ip, deque())
+            window_start = now - settings.runtime.rate_limit_window_seconds
+            while history and history[0] <= window_start:
+                history.popleft()
+            if len(history) >= settings.runtime.rate_limit_requests:
+                retry_after = max(1, math.ceil(history[0] - window_start))
+                limited_response = error_response(
+                    429, "rate_limit_exceeded", "Too many requests"
+                )
+                limited_response.headers["Retry-After"] = str(retry_after)
+                return limited_response
+            history.append(now)
+
         if query_id not in queries:
             return error_response(404, "query_not_found", "Published Query not found")
         sql = queries[query_id]
+        with cache_lock:
+            cached = cache.get(query_id)
+            if cached is not None and cached[0] > now:
+                return cached[1]
+            cache.pop(query_id, None)
 
-        try:
-            with closing(settings.database.connect_read_only()) as connection:
-                row = connection.execute(sql).fetchone()
-        except sqlite3.Error as error:
-            if error.sqlite_errorcode not in TRANSIENT_SQLITE_ERROR_CODES:
-                raise
-            log_exception("Source Database query failed", error)
+        if not query_slots.acquire(blocking=False):
             return error_response(
                 503,
                 "database_unavailable",
                 "Source Database temporarily unavailable",
             )
+        try:
+            try:
+                with closing(
+                    settings.database.connect_read_only(
+                        timeout=settings.runtime.query_timeout_seconds
+                    )
+                ) as connection:
+                    deadline = (
+                        time.monotonic() + settings.runtime.query_timeout_seconds
+                    )
+                    connection.set_progress_handler(
+                        lambda: int(time.monotonic() >= deadline), 1000
+                    )
+                    row = connection.execute(sql).fetchone()
+            except sqlite3.Error as error:
+                if error.sqlite_errorcode not in TRANSIENT_SQLITE_ERROR_CODES:
+                    raise
+                log_exception("Source Database query failed", error)
+                return error_response(
+                    503,
+                    "database_unavailable",
+                    "Source Database temporarily unavailable",
+                )
+        finally:
+            query_slots.release()
 
         if row is None:
             raise RuntimeError("Published Query returned no result")
 
-        return QueryResponse(value=float(row[0]), unit="percent", period=row[1])
+        response = QueryResponse(value=float(row[0]), unit="percent", period=row[1])
+        if settings.runtime.cache_ttl_seconds > 0:
+            with cache_lock:
+                cache[query_id] = (
+                    time.monotonic() + settings.runtime.cache_ttl_seconds,
+                    response,
+                )
+        return response
 
     return app

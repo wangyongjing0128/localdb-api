@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Self
 
 import yaml
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 READ_ONLY_SQLITE_ACTIONS = frozenset(
@@ -32,9 +32,9 @@ def read_only_sqlite_authorizer(
 class DatabaseSettings(BaseModel):
     path: Path
 
-    def connect_read_only(self) -> sqlite3.Connection:
+    def connect_read_only(self, timeout: float = 2.0) -> sqlite3.Connection:
         database_uri = self.path.resolve().as_uri() + "?mode=ro"
-        connection = sqlite3.connect(database_uri, uri=True, timeout=2.0)
+        connection = sqlite3.connect(database_uri, uri=True, timeout=timeout)
         try:
             connection.execute("PRAGMA query_only = ON")
         except Exception:
@@ -60,9 +60,24 @@ class PublishedQuery(BaseModel):
         return f"SELECT ({statement}) AS value, strftime('%Y-%m', 'now') AS period"
 
 
+class RuntimeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cache_ttl_seconds: float = Field(default=60.0, ge=0, allow_inf_nan=False)
+    rate_limit_requests: int = Field(default=60, ge=1)
+    rate_limit_window_seconds: float = Field(
+        default=60.0, gt=0, allow_inf_nan=False
+    )
+    max_concurrent_queries: int = Field(default=4, ge=1)
+    query_timeout_seconds: float = Field(
+        default=2.0, gt=0, allow_inf_nan=False
+    )
+
+
 class Settings(BaseModel):
     database: DatabaseSettings
     queries: list[PublishedQuery]
+    runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
 
     @model_validator(mode="after")
     def require_unique_query_ids(self) -> Self:

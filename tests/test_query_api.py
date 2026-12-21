@@ -1,16 +1,19 @@
 import hashlib
+import ipaddress
 import os
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 import httpx
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,12 +46,17 @@ def write_config(
     database: Path,
     config_path: Path,
     additional_queries: list[dict[str, str]] | None = None,
+    runtime: dict[str, object] | None = None,
 ) -> None:
     queries = [{"id": "invoice-deletion-ratio", "sql": INVOICE_DELETION_RATIO_SQL}]
     queries.extend(additional_queries or [])
-    config_path.write_text(
-        yaml.safe_dump({"database": {"path": str(database)}, "queries": queries})
-    )
+    config: dict[str, object] = {
+        "database": {"path": str(database)},
+        "queries": queries,
+    }
+    if runtime is not None:
+        config["runtime"] = runtime
+    config_path.write_text(yaml.safe_dump(config))
 
 
 def available_port() -> int:
@@ -57,8 +65,23 @@ def available_port() -> int:
         return listener.getsockname()[1]
 
 
+def non_loopback_ipv4_address() -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("192.0.2.1", 80))
+        address = sock.getsockname()[0]
+    if ipaddress.ip_address(address).is_loopback:
+        raise RuntimeError("A non-loopback test address is not available")
+    return address
+
+
 @contextmanager
-def running_service(config_path: Path, log_path: Path | None = None) -> Iterator[str]:
+def running_service(
+    config_path: Path,
+    log_path: Path | None = None,
+    *,
+    host: str = "127.0.0.1",
+    connect_host: str | None = None,
+) -> Iterator[str]:
     port = available_port()
     log_handle = log_path.open("w") if log_path is not None else None
     process = subprocess.Popen(
@@ -69,7 +92,7 @@ def running_service(config_path: Path, log_path: Path | None = None) -> Iterator
             "--config",
             str(config_path),
             "--host",
-            "127.0.0.1",
+            host,
             "--port",
             str(port),
         ],
@@ -79,7 +102,7 @@ def running_service(config_path: Path, log_path: Path | None = None) -> Iterator
         stderr=subprocess.STDOUT,
         text=True,
     )
-    base_url = f"http://127.0.0.1:{port}"
+    base_url = f"http://{connect_host or host}:{port}"
     try:
         with httpx.Client(base_url=base_url, trust_env=False) as client:
             deadline = time.monotonic() + 10
@@ -109,11 +132,15 @@ def running_service(config_path: Path, log_path: Path | None = None) -> Iterator
 
 @contextmanager
 def running_client(
-    config_path: Path, log_path: Path | None = None
+    config_path: Path,
+    log_path: Path | None = None,
+    *,
+    host: str = "127.0.0.1",
+    connect_host: str | None = None,
 ) -> Iterator[httpx.Client]:
-    with running_service(config_path, log_path) as base_url, httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with running_service(
+        config_path, log_path, host=host, connect_host=connect_host
+    ) as base_url, httpx.Client(base_url=base_url, trust_env=False) as client:
         yield client
 
 
@@ -405,3 +432,244 @@ def test_locked_source_database_times_out_with_503(tmp_path: Path) -> None:
     }
     assert str(database) not in response.text
     assert "Traceback" not in response.text
+
+
+def test_cache_expiry_preserves_each_value_and_period_snapshot(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    write_config(database, config_path, runtime={"cache_ttl_seconds": 0.5})
+
+    with running_client(config_path) as client:
+        first_response = client.get("/api/v1/queries/invoice-deletion-ratio")
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE invoice SET gross_amount = '25'")
+            connection.execute("UPDATE invoice2 SET gross_amount = '75'")
+        cached_response = client.get("/api/v1/queries/invoice-deletion-ratio")
+
+        deadline = time.monotonic() + 3
+        while True:
+            fresh_response = client.get("/api/v1/queries/invoice-deletion-ratio")
+            if fresh_response.json().get("value") == 75.0:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError("Cached Query API result did not expire")
+            time.sleep(0.05)
+
+    expected_original = {
+        "value": 25.0,
+        "unit": "percent",
+        "period": current_utc_month(),
+    }
+    assert first_response.status_code == 200
+    assert first_response.json() == expected_original
+    assert cached_response.status_code == 200
+    assert cached_response.json() == expected_original
+    assert fresh_response.status_code == 200
+    assert fresh_response.json() == {
+        "value": 75.0,
+        "unit": "percent",
+        "period": current_utc_month(),
+    }
+
+
+def test_per_ip_rate_limit_returns_a_sanitized_429(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    write_config(
+        database,
+        config_path,
+        runtime={"rate_limit_requests": 2, "rate_limit_window_seconds": 60},
+    )
+
+    with running_client(config_path) as client:
+        responses = [
+            client.get("/api/v1/queries/invoice-deletion-ratio") for _ in range(3)
+        ]
+
+    assert [response.status_code for response in responses] == [200, 200, 429]
+    limited_response = responses[-1]
+    assert limited_response.json() == {
+        "error": {"code": "rate_limit_exceeded", "message": "Too many requests"}
+    }
+    assert 1 <= int(limited_response.headers["Retry-After"]) <= 60
+    assert str(database) not in limited_response.text
+    assert "Traceback" not in limited_response.text
+
+
+def test_local_proxy_uses_the_client_address_appended_by_nginx(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    write_config(
+        database,
+        config_path,
+        runtime={"rate_limit_requests": 1, "rate_limit_window_seconds": 60},
+    )
+
+    with running_client(config_path) as client:
+        first_response = client.get(
+            "/api/v1/queries/invoice-deletion-ratio",
+            headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.20"},
+        )
+        spoofed_chain_response = client.get(
+            "/api/v1/queries/invoice-deletion-ratio",
+            headers={"X-Forwarded-For": "198.51.100.2, 203.0.113.20"},
+        )
+        other_client_response = client.get(
+            "/api/v1/queries/invoice-deletion-ratio",
+            headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.21"},
+        )
+
+    assert first_response.status_code == 200
+    assert spoofed_chain_response.status_code == 429
+    assert other_client_response.status_code == 200
+
+
+def test_direct_non_loopback_callers_cannot_spoof_their_rate_limit_ip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    write_config(
+        database,
+        config_path,
+        runtime={"rate_limit_requests": 1, "rate_limit_window_seconds": 60},
+    )
+    direct_address = non_loopback_ipv4_address()
+
+    with running_client(
+        config_path, host="0.0.0.0", connect_host=direct_address
+    ) as client:
+        first_response = client.get(
+            "/api/v1/queries/invoice-deletion-ratio",
+            headers={"X-Forwarded-For": "203.0.113.30"},
+        )
+        spoofed_response = client.get(
+            "/api/v1/queries/invoice-deletion-ratio",
+            headers={"X-Forwarded-For": "203.0.113.31"},
+        )
+
+    assert first_response.status_code == 200
+    assert spoofed_response.status_code == 429
+
+
+def test_slow_database_query_times_out_with_a_sanitized_503(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    slow_sql = """
+        WITH RECURSIVE numbers(value) AS (
+            SELECT 1
+            UNION ALL
+            SELECT value + 1 FROM numbers WHERE value < 10000000
+        )
+        SELECT COUNT(*) FROM numbers
+    """
+    write_config(
+        database,
+        config_path,
+        additional_queries=[{"id": "slow-query", "sql": slow_sql}],
+        runtime={"cache_ttl_seconds": 0, "query_timeout_seconds": 0.05},
+    )
+
+    with running_client(config_path) as client:
+        response = client.get("/api/v1/queries/slow-query", timeout=5.0)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "code": "database_unavailable",
+            "message": "Source Database temporarily unavailable",
+        }
+    }
+    assert slow_sql not in response.text
+    assert str(database) not in response.text
+    assert "Traceback" not in response.text
+
+
+def test_concurrency_limit_rejects_work_when_database_slots_are_full(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    slow_sql = """
+        WITH RECURSIVE numbers(value) AS (
+            SELECT 1
+            UNION ALL
+            SELECT value + 1 FROM numbers WHERE value < 10000000
+        )
+        SELECT COUNT(*) FROM numbers
+    """
+    write_config(
+        database,
+        config_path,
+        additional_queries=[
+            {"id": "slow-query", "sql": slow_sql},
+            {"id": "fast-query", "sql": "SELECT 42.0"},
+        ],
+        runtime={
+            "cache_ttl_seconds": 0,
+            "rate_limit_requests": 10,
+            "max_concurrent_queries": 1,
+            "query_timeout_seconds": 0.5,
+        },
+    )
+
+    with running_client(config_path) as client:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            slow_future = pool.submit(
+                client.get, "/api/v1/queries/slow-query", timeout=5.0
+            )
+            time.sleep(0.1)
+            saturated_response = client.get(
+                "/api/v1/queries/fast-query", timeout=5.0
+            )
+            slow_future.result(timeout=5.0)
+
+    assert saturated_response.status_code == 503
+    assert saturated_response.json() == {
+        "error": {
+            "code": "database_unavailable",
+            "message": "Source Database temporarily unavailable",
+        }
+    }
+    assert str(database) not in saturated_response.text
+    assert "Traceback" not in saturated_response.text
+
+
+def test_defaults_cache_results_and_allow_sixty_requests_per_ip(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    write_config(database, config_path)
+
+    with running_client(config_path) as client:
+        first_response = client.get("/api/v1/queries/invoice-deletion-ratio")
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE invoice SET gross_amount = '25'")
+            connection.execute("UPDATE invoice2 SET gross_amount = '75'")
+        cached_responses = [
+            client.get("/api/v1/queries/invoice-deletion-ratio") for _ in range(59)
+        ]
+        limited_response = client.get("/api/v1/queries/invoice-deletion-ratio")
+
+    expected_cached = {
+        "value": 25.0,
+        "unit": "percent",
+        "period": current_utc_month(),
+    }
+    assert first_response.status_code == 200
+    assert first_response.json() == expected_cached
+    assert all(response.status_code == 200 for response in cached_responses)
+    assert all(response.json() == expected_cached for response in cached_responses)
+    assert limited_response.status_code == 429
+    assert 1 <= int(limited_response.headers["Retry-After"]) <= 60

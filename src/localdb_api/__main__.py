@@ -15,7 +15,13 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = load_validated_settings(args.config)
-    uvicorn.run(create_app(settings), host=args.host, port=args.port)
+    uvicorn.run(
+        create_app(settings),
+        host=args.host,
+        port=args.port,
+        proxy_headers=True,
+        forwarded_allow_ips="127.0.0.1,::1",
+    )
 
 
 if __name__ == "__main__":
