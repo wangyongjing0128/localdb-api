@@ -67,6 +67,8 @@ Cache, request history, and query slots belong to the single Uvicorn process. No
 ## Test and typecheck
 
 ```bash
+.venv/bin/python -m ruff check .
+.venv/bin/python -m ruff format --check .
 .venv/bin/python -m pytest
 .venv/bin/python -m mypy
 ```

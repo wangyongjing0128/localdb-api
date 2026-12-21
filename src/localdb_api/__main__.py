@@ -8,7 +8,9 @@ from localdb_api.config import load_validated_settings
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Serve configured SQLite queries over HTTP")
+    parser = argparse.ArgumentParser(
+        description="Serve configured SQLite queries over HTTP"
+    )
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)

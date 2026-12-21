@@ -129,9 +129,7 @@ def create_app(settings: Settings) -> FastAPI:
                         timeout=settings.runtime.query_timeout_seconds
                     )
                 ) as connection:
-                    deadline = (
-                        time.monotonic() + settings.runtime.query_timeout_seconds
-                    )
+                    deadline = time.monotonic() + settings.runtime.query_timeout_seconds
                     connection.set_progress_handler(
                         lambda: int(time.monotonic() >= deadline), 1000
                     )

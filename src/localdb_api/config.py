@@ -6,7 +6,6 @@ from typing import Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-
 READ_ONLY_SQLITE_ACTIONS = frozenset(
     {
         sqlite3.SQLITE_SELECT,
@@ -65,13 +64,9 @@ class RuntimeSettings(BaseModel):
 
     cache_ttl_seconds: float = Field(default=60.0, ge=0, allow_inf_nan=False)
     rate_limit_requests: int = Field(default=60, ge=1)
-    rate_limit_window_seconds: float = Field(
-        default=60.0, gt=0, allow_inf_nan=False
-    )
+    rate_limit_window_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     max_concurrent_queries: int = Field(default=4, ge=1)
-    query_timeout_seconds: float = Field(
-        default=2.0, gt=0, allow_inf_nan=False
-    )
+    query_timeout_seconds: float = Field(default=2.0, gt=0, allow_inf_nan=False)
 
 
 class Settings(BaseModel):

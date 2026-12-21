@@ -11,3 +11,11 @@ Use the five canonical triage roles with their default label strings. See `docs/
 ### Domain docs
 
 Single-context domain docs: root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
+
+### Repository preflight
+
+Before repository setup or a release, see `docs/agents/github-preflight.md`.
+
+### Subagents
+
+For worktrees, review artifacts, and context handoffs, see `docs/agents/subagents.md`.

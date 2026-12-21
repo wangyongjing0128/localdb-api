@@ -21,7 +21,9 @@ def write_queries_config(
     )
 
 
-def write_config(database: Path, config_path: Path, sql: str = INVOICE_DELETION_RATIO_SQL) -> None:
+def write_config(
+    database: Path, config_path: Path, sql: str = INVOICE_DELETION_RATIO_SQL
+) -> None:
     write_queries_config(
         database,
         config_path,
