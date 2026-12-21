@@ -29,7 +29,7 @@ def write_config(database: Path, config_path: Path, sql: str = INVOICE_DELETION_
     )
 
 
-def assert_startup_rejected(config_path: Path) -> str:
+def assert_startup_rejected(config_path: Path, *, timeout: float = 3) -> str:
     process = subprocess.Popen(
         [
             sys.executable,
@@ -49,12 +49,12 @@ def assert_startup_rejected(config_path: Path) -> str:
         text=True,
     )
     try:
-        output, _ = process.communicate(timeout=3)
+        output, _ = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as error:
         process.kill()
         output, _ = process.communicate()
         raise AssertionError(
-            f"Service started instead of rejecting invalid configuration:\n{output}"
+            f"Service did not reject configuration within {timeout} seconds:\n{output}"
         ) from error
 
     assert process.returncode != 0, output
@@ -145,6 +145,33 @@ def test_non_sqlite_source_database_is_rejected_at_startup(tmp_path: Path) -> No
     output = assert_startup_rejected(config_path)
 
     assert "not a database" in output
+
+
+def test_startup_database_probe_uses_the_configured_query_timeout(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE invoice (gross_amount TEXT)")
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "database": {"path": str(database)},
+                "queries": [{"id": "fixed-ratio", "sql": "SELECT 1"}],
+                "runtime": {"query_timeout_seconds": 0.1},
+            }
+        )
+    )
+
+    blocker = sqlite3.connect(database)
+    try:
+        blocker.execute("BEGIN EXCLUSIVE")
+        output = assert_startup_rejected(config_path, timeout=1)
+    finally:
+        blocker.close()
+
+    assert "database is locked" in output
 
 
 @pytest.mark.parametrize(

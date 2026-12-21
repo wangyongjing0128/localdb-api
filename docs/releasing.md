@@ -19,8 +19,8 @@ Only full `vX.Y.Z` tags are accepted. Tags with omitted components, leading-zero
 
 The release run performs these steps in order:
 
-1. Validate the tag and pinned deployment version, install the development dependencies, typecheck, and run the full pytest suite.
-2. Build a `linux/amd64` image with version, source, and commit OCI labels, then run the established `tests/container_smoke.py` real-process/public-HTTP check. A failed test or smoke check prevents publication.
+1. Validate the tag and pinned deployment version, validate Compose, install development tooling and the hash-locked runtime from `requirements.lock`, typecheck, and run the full pytest suite.
+2. Build a `linux/amd64` image with version, source, and commit OCI labels, then run the established `tests/container_smoke.py` Compose/real-process/public-HTTP check. A failed test or smoke check prevents publication.
 3. Log in to GHCR with the run's short-lived `GITHUB_TOKEN` and push only the explicit version tag. Only the publication job has `packages: write`; all jobs otherwise retain only `contents: read`. Checkout credentials are not persisted, no long-lived registry PAT is required, and the token is passed only to the masked Docker login action.
 4. In a separate job with no registry credentials, pull that exact tag using an empty Docker configuration, verify its architecture/version/commit labels, and run the same container HTTP smoke test against the anonymously pulled image.
 
@@ -52,6 +52,6 @@ python3 tests/container_smoke.py "$IMAGE"
 rm -rf "$ANONYMOUS_DOCKER_CONFIG"
 ```
 
-The smoke test requires only Python 3's standard library in addition to Docker. It checks the real container's `amd64` architecture, non-root identity, read-only configuration and live WAL storage, one application process, and Published Query responses over public HTTP. Record the successful Actions run and this public-pull evidence before calling a new release verified.
+The smoke test requires only Python 3's standard library in addition to Docker and the Compose plugin. It checks the real Compose deployment's `amd64` image, non-root identity, host networking with loopback-only Uvicorn, read-only configuration and live WAL storage with setgid/group-only permissions, atomic YAML replacement after restart, one application process, distinct forwarded-client rate-limit buckets, and Published Query responses over public HTTP. Record the successful Actions run and this public-pull evidence before calling a new release verified.
 
 Deployment operators can then follow [the deployment guide](deployment.md). Upgrades and rollbacks are deliberate operator actions: select the desired explicit tag, pull it, update Compose, recreate the service, and verify health. This release workflow never performs those actions automatically.
