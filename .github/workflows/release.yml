@@ -1,0 +1,133 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test release commit
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.release.outputs.image }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Validate the explicit release version
+        id: release
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tags must have the form vX.Y.Z; got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          python - "$version" <<'PY'
+          import os
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          expected = sys.argv[1]
+          with Path("pyproject.toml").open("rb") as stream:
+              actual = tomllib.load(stream)["project"]["version"]
+          if actual != expected:
+              raise SystemExit(
+                  f"Release tag version {expected} does not match project version {actual}"
+              )
+
+          image = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}:{expected}"
+          compose_lines = [
+              line.strip() for line in Path("compose.yaml").read_text().splitlines()
+          ]
+          if f"image: {image}" not in compose_lines:
+              raise SystemExit(f"compose.yaml must pin this release as 'image: {image}'")
+          PY
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Install dependencies
+        run: python -m pip install -e '.[dev]'
+      - name: Typecheck
+        run: python -m mypy
+      - name: Test
+        run: python -m pytest
+
+  publish:
+    name: Build, smoke-test, and publish GHCR image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.test.outputs.image }}
+      VERSION: ${{ needs.test.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the explicitly versioned linux/amd64 image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "$IMAGE" \
+            .
+      - name: Exercise the release candidate through public HTTP
+        run: python3 tests/container_smoke.py "$IMAGE"
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the explicit version tag
+        run: docker push "$IMAGE"
+
+  verify-public:
+    name: Verify anonymous pull and public HTTP
+    needs:
+      - test
+      - publish
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.test.outputs.image }}
+      VERSION: ${{ needs.test.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pull the published image without registry credentials
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/anonymous-docker-config
+        run: |
+          set -euo pipefail
+          mkdir -p "$DOCKER_CONFIG"
+          docker image rm "$IMAGE" >/dev/null 2>&1 || true
+          docker pull "$IMAGE"
+      - name: Verify the pulled artifact identity
+        run: |
+          set -euo pipefail
+          architecture="$(docker image inspect --format '{{.Architecture}}' "$IMAGE")"
+          version="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$IMAGE")"
+          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")"
+          test "$architecture" = amd64
+          test "$version" = "$VERSION"
+          test "$revision" = "$GITHUB_SHA"
+          printf 'Verified anonymous pull: %s (linux/%s, revision %s)\n' \
+            "$IMAGE" "$architecture" "$revision"
+      - name: Exercise the anonymously pulled image through public HTTP
+        run: python3 tests/container_smoke.py "$IMAGE"
