@@ -22,3 +22,13 @@ jobs:
         run: python -m mypy
       - name: Test
         run: python -m pytest
+
+  container-smoke:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the linux/amd64 image
+        run: docker build --platform linux/amd64 --tag localdb-api:container-smoke .
+      - name: Exercise the container through public HTTP
+        run: python3 tests/container_smoke.py localdb-api:container-smoke
