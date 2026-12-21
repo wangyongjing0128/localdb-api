@@ -27,6 +27,10 @@ curl http://127.0.0.1:8000/api/v1/queries/invoice-deletion-ratio
 
 The response contains a numeric `value`, `unit` set to `percent`, and the UTC `period` in `YYYY-MM` form. Interactive documentation is available at `/docs`; the health endpoint is `/healthz`.
 
+## Deploy with Docker and existing Nginx
+
+See the [repeatable deployment guide](docs/deployment.md) for the pinned Linux x86_64 image, loopback-only Compose configuration, host-mounted YAML and SQLite storage, WAL permissions, health checks, upgrades, and rollback. The [Nginx snippet](docs/deployment/nginx.conf.example) integrates with an existing HTTPS server; it does not install Nginx or manage certificates.
+
 ## Configuration and Source Database safety
 
 Startup rejects an unreadable Source Database, duplicate Published Query identifiers, empty SQL, multiple statements, and non-read-only statements. Changes to YAML take effect only after a restart.
