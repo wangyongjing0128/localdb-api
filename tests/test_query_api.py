@@ -31,7 +31,9 @@ def create_invoice_database(
 ) -> None:
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE invoice (gross_amount TEXT, report_date TEXT)")
-        connection.execute("CREATE TABLE invoice2 (gross_amount TEXT, report_date TEXT)")
+        connection.execute(
+            "CREATE TABLE invoice2 (gross_amount TEXT, report_date TEXT)"
+        )
         report_date = f"{current_utc_month()}-15"
         connection.executemany(
             "INSERT INTO invoice VALUES (?, ?)",
@@ -128,7 +130,9 @@ def running_service(
                 except httpx.TransportError:
                     pass
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("Service did not become healthy within 10 seconds")
+                    raise RuntimeError(
+                        "Service did not become healthy within 10 seconds"
+                    )
                 time.sleep(0.05)
         yield base_url, process
     finally:
@@ -150,11 +154,12 @@ def running_client(
     host: str = "127.0.0.1",
     connect_host: str | None = None,
 ) -> Iterator[httpx.Client]:
-    with running_service(
-        config_path, log_path, host=host, connect_host=connect_host
-    ) as (base_url, _process), httpx.Client(
-        base_url=base_url, trust_env=False
-    ) as client:
+    with (
+        running_service(
+            config_path, log_path, host=host, connect_host=connect_host
+        ) as (base_url, _process),
+        httpx.Client(base_url=base_url, trust_env=False) as client,
+    ):
         yield client
 
 
@@ -279,9 +284,7 @@ def test_unknown_route_uses_the_sanitized_error_contract(tmp_path: Path) -> None
         response = client.get("/not-a-route")
 
     assert response.status_code == 404
-    assert response.json() == {
-        "error": {"code": "not_found", "message": "Not Found"}
-    }
+    assert response.json() == {"error": {"code": "not_found", "message": "Not Found"}}
 
 
 def test_documentation_and_health_endpoints_are_public(tmp_path: Path) -> None:
@@ -431,9 +434,7 @@ def test_locked_source_database_times_out_with_503(tmp_path: Path) -> None:
         blocker = sqlite3.connect(database)
         try:
             blocker.execute("BEGIN EXCLUSIVE")
-            response = client.get(
-                "/api/v1/queries/invoice-deletion-ratio", timeout=5.0
-            )
+            response = client.get("/api/v1/queries/invoice-deletion-ratio", timeout=5.0)
         finally:
             blocker.close()
 
@@ -522,10 +523,13 @@ def test_expired_client_rate_limit_state_does_not_accumulate(tmp_path: Path) -> 
         runtime={"rate_limit_requests": 1, "rate_limit_window_seconds": 0.05},
     )
 
-    with running_service(config_path, tmp_path / "service.log") as (
-        base_url,
-        process,
-    ), httpx.Client(base_url=base_url, trust_env=False) as client:
+    with (
+        running_service(config_path, tmp_path / "service.log") as (
+            base_url,
+            process,
+        ),
+        httpx.Client(base_url=base_url, trust_env=False) as client,
+    ):
 
         def exercise_client_batch(batch: int) -> None:
             for index in range(2000):

@@ -296,9 +296,13 @@ def smoke_test(image: str) -> None:
                 "unit": "percent",
                 "period": expected_period,
             }:
-                raise AssertionError(f"Unexpected initial query response: {first_response}")
+                raise AssertionError(
+                    f"Unexpected initial query response: {first_response}"
+                )
             if storage_hashes(data_dir) != hashes_before:
-                raise AssertionError("Container startup/query changed Source Database storage")
+                raise AssertionError(
+                    "Container startup/query changed Source Database storage"
+                )
 
             writer.execute(
                 "UPDATE invoice SET gross_amount = '25' WHERE report_date = ?",

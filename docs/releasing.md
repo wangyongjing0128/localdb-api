@@ -11,7 +11,8 @@ Before tagging a release:
 1. Choose the next version deliberately; do not reuse a published version for different content.
 2. Set `project.version` in `pyproject.toml` to `X.Y.Z` and the Compose `image:` tag to the same `X.Y.Z`. Update the version in deployment examples and review the release changes.
 3. Integrate and commit those changes. The release workflow rejects a tag whose version does not match both `pyproject.toml` and `compose.yaml`.
-4. Create and push the reviewed `vX.Y.Z` tag through the repository's normal maintainer process. The tag push triggers `.github/workflows/release.yml` for that exact commit.
+4. Run `python3 scripts/check_github_preflight.py --release` and resolve every reported settings failure before tagging. Also review the manual token checklist in [GitHub preflight](agents/github-preflight.md); the script cannot introspect every Fine-grained token scope.
+5. Create and push the reviewed `vX.Y.Z` tag through the repository's normal maintainer process. The tag push triggers `.github/workflows/release.yml` for that exact commit.
 
 Only full `vX.Y.Z` tags are accepted. Tags with omitted components, leading-zero components, suffixes, or other formats fail before tests or publication.
 
@@ -19,7 +20,7 @@ Only full `vX.Y.Z` tags are accepted. Tags with omitted components, leading-zero
 
 The release run performs these steps in order:
 
-1. Validate the tag and pinned deployment version, validate Compose, install development tooling and the hash-locked runtime from `requirements.lock`, typecheck, and run the full pytest suite.
+1. Validate the tag and pinned deployment version, validate Compose, install the hash-locked development environment from `requirements-dev.lock`, run Ruff and strict mypy, and run the full pytest suite.
 2. Build a `linux/amd64` image with version, source, and commit OCI labels, then run the established `tests/container_smoke.py` Compose/real-process/public-HTTP check. A failed test or smoke check prevents publication.
 3. Log in to GHCR with the run's short-lived `GITHUB_TOKEN` and push only the explicit version tag. Only the publication job has `packages: write`; all jobs otherwise retain only `contents: read`. Checkout credentials are not persisted, no long-lived registry PAT is required, and the token is passed only to the masked Docker login action.
 4. In a separate job with no registry credentials, pull that exact tag using an empty Docker configuration, verify its architecture/version/commit labels, and run the same container HTTP smoke test against the anonymously pulled image.
