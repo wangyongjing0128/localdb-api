@@ -1,0 +1,36 @@
+services:
+  query-api:
+    image: ghcr.io/wangyongjing0128/localdb-api:0.1.0
+    platform: linux/amd64
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - python
+      - -m
+      - localdb_api
+      - --config
+      - /config/config.yaml
+      - --host
+      - 127.0.0.1
+      - --port
+      - "${LOCALDB_API_HOST_PORT:-8000}"
+    volumes:
+      - "${LOCALDB_API_CONFIG_DIR:-./deployment-config}:/config:ro"
+      - "${LOCALDB_API_DATA_DIR:-./data}:/data:ro"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${LOCALDB_API_HOST_PORT:-8000}/healthz', timeout=2).read()"
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3

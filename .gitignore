@@ -10,3 +10,6 @@ htmlcov/
 *.db-wal
 build/
 dist/
+deployment-config/
+.scratch/
+.worktrees/
