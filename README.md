@@ -27,6 +27,16 @@ curl http://127.0.0.1:8000/api/v1/queries/invoice-deletion-ratio
 
 The response contains a numeric `value`, `unit` set to `percent`, and the UTC `period` in `YYYY-MM` form. Interactive documentation is available at `/docs`; the health endpoint is `/healthz`.
 
+## Configuration and Source Database safety
+
+Startup rejects an unreadable Source Database, duplicate Published Query identifiers, empty SQL, multiple statements, and non-read-only statements. Changes to YAML take effect only after a restart.
+
+Run the service as a dedicated unprivileged user, not root. Grant that user read access to the YAML and Source Database, but do not grant it write access to the database or its directory. Let any external writer use a separate account with only the permissions it needs.
+
+For a live SQLite database in WAL mode, mount and permission the database together with its `-wal` and `-shm` files. Read-only SQLite connections need consistent access to all three; verify the deployment as the service user rather than relying on root's ability to bypass filesystem permission checks.
+
+Unexpected failures return a sanitized JSON 500 response. Database lock timeout and temporary unavailability return a sanitized JSON 503 response. SQL, paths, and stack traces remain in server-side diagnostics rather than public responses.
+
 ## Test and typecheck
 
 ```bash
