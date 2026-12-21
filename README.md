@@ -37,6 +37,27 @@ For a live SQLite database in WAL mode, mount and permission the database togeth
 
 Unexpected failures return a sanitized JSON 500 response. Database lock timeout and temporary unavailability return a sanitized JSON 503 response. SQL, paths, and stack traces remain in server-side diagnostics rather than public responses.
 
+## Runtime protection
+
+The optional `runtime` YAML section has these defaults:
+
+```yaml
+runtime:
+  cache_ttl_seconds: 60
+  rate_limit_requests: 60
+  rate_limit_window_seconds: 60
+  max_concurrent_queries: 4
+  query_timeout_seconds: 2
+```
+
+Successful Published Query results are cached in process as one value/unit/UTC-period snapshot. The cache is keyed by Published Query identifier and expires using the configured lifetime; setting `cache_ttl_seconds` to `0` disables caching. Source Database changes become visible after expiry or a restart.
+
+Each client IP receives a sliding-window request allowance. Requests over the allowance, including cache hits, return HTTP 429 with a sanitized `rate_limit_exceeded` error and a `Retry-After` header. Forwarded client addresses are accepted only when the immediate proxy peer is loopback (`127.0.0.1` or `::1`); ambient `FORWARDED_ALLOW_IPS` settings cannot broaden that trust. Configure the local Nginx hop to append the client address with `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, and keep direct application access bound to the host loopback interface.
+
+At most `max_concurrent_queries` database statements execute at once. A request that cannot obtain a query slot immediately receives the established sanitized HTTP 503 `database_unavailable` response rather than creating unbounded SQLite work. SQLite execution and lock waits use `query_timeout_seconds`; exceeding the limit interrupts execution and returns the same retryable 503 behavior.
+
+Cache, request history, and query slots belong to the single Uvicorn process. No distributed cache or coordination service is used, and restarting the process resets this runtime state. Invalid, non-finite, or unknown runtime settings prevent startup.
+
 ## Test and typecheck
 
 ```bash

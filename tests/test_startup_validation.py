@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,3 +145,37 @@ def test_non_sqlite_source_database_is_rejected_at_startup(tmp_path: Path) -> No
     output = assert_startup_rejected(config_path)
 
     assert "not a database" in output
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        {"cache_ttl_seconds": -1},
+        {"rate_limit_requests": 0},
+        {"rate_limit_window_seconds": 0},
+        {"max_concurrent_queries": 0},
+        {"query_timeout_seconds": 0},
+        {"query_timeout_seconds": float("inf")},
+        {"cache_ttl_seconds": float("nan")},
+        {"cache_ttl_seconds": 60, "unknown_setting": 1},
+    ],
+)
+def test_unsafe_runtime_settings_are_rejected_at_startup(
+    tmp_path: Path, runtime: dict[str, object]
+) -> None:
+    database = tmp_path / "source.db"
+    config_path = tmp_path / "config.yaml"
+    sqlite3.connect(database).close()
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "database": {"path": str(database)},
+                "queries": [{"id": "fixed-ratio", "sql": "SELECT 1"}],
+                "runtime": runtime,
+            }
+        )
+    )
+
+    output = assert_startup_rejected(config_path)
+
+    assert "runtime" in output
