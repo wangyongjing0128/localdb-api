@@ -4,37 +4,53 @@ This release supports a **single Query API container on a Linux x86_64 host**. T
 
 The container is not a public entrypoint. Docker publishes it on host loopback only, and the host's existing Nginx instance provides the public HTTPS endpoint. This release does not provide automatic server deployment, Kubernetes resources, high availability, or ARM/multi-architecture images.
 
-## 1. Prerequisites
+## 1. Prerequisites, release selection, and image verification
 
 Prepare:
 
 - An `x86_64` Linux host (`uname -m` prints `x86_64`).
-- Docker Engine 24 or newer with the Docker Compose v2 plugin (`docker compose version`). No host Python packages are needed.
+- Docker Engine 24 or newer with the Docker Compose v2 plugin (`docker compose version`). No application Python packages are needed on the host. The optional pre-deployment container smoke command also needs a Python 3 interpreter, but only uses its standard library.
 - Permission to run Docker and to read the deployment YAML and Source Database directory, plus `sudo` for the ownership/permission examples.
 - Git and curl for the retrieval and health-check commands below, and `ss` (normally from iproute2) for the port-conflict check.
 - An existing Nginx HTTPS server whose configuration the operator is authorized to change. Nginx installation and certificate provisioning remain outside this release.
 - A public, versioned image in GHCR. The Compose example and these instructions use version `0.1.0`; do not substitute `latest`.
 - For a WAL-mode Source Database, an external writer on the same host. SQLite WAL does not support a network filesystem shared between hosts.
 
-Obtain the release files without installing application dependencies on the host:
+Select a Git `vX.Y.Z` tag whose complete **release** Actions run is green, including **Verify anonymous pull and public HTTP**. A tag or pushed image alone is not verified release evidence. The [maintainer release guide](releasing.md) explains the check order and the one-time public GHCR package setting. Use image tag `X.Y.Z` without the Git tag's leading `v`; this guide uses Git tag `v0.1.0` and image tag `0.1.0`. Substitute another verified version consistently in the clone, image, and Compose tag.
+
+Obtain the selected release files without installing application dependencies on the host:
 
 ```bash
 git clone --depth 1 --branch v0.1.0 \
   https://github.com/wangyongjing0128/localdb-api.git
 cd localdb-api
+VERSION=0.1.0
+IMAGE="ghcr.io/wangyongjing0128/localdb-api:${VERSION}"
 ```
 
 If release files are supplied through another configuration-management process, use its copy of the same `v0.1.0` files instead. Run subsequent Compose commands from the directory containing `compose.yaml`.
 
-Pull the exact image before configuring the service:
+Pull the exact image before configuring the service. Using a new empty `DOCKER_CONFIG` proves that the public image does not rely on an existing registry login:
 
 ```bash
-docker pull ghcr.io/wangyongjing0128/localdb-api:0.1.0
-docker image inspect --format '{{.Architecture}}' \
-  ghcr.io/wangyongjing0128/localdb-api:0.1.0
+ANONYMOUS_DOCKER_CONFIG="$(mktemp -d)"
+DOCKER_CONFIG="$ANONYMOUS_DOCKER_CONFIG" docker pull "$IMAGE"
+rm -rf "$ANONYMOUS_DOCKER_CONFIG"
+docker image inspect \
+  --format '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' \
+  "$IMAGE"
+docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE"
 ```
 
-The second command must print `amd64`. Anonymous retrieval is sufficient when the GHCR package is public; no registry login or local image build is part of deployment.
+The first inspection must start with `amd64 0.1.0`, followed by the release commit recorded in the successful Actions run. Record the printed `ghcr.io/...@sha256:...` digest as the identity of the verified artifact. Stop if the architecture, version, or source revision does not match the selected release; do not bypass a mismatch with `latest` or a local build.
+
+For an independent pre-deployment check of that pulled image, run the established real-process/public-HTTP smoke test without rebuilding:
+
+```bash
+python3 tests/container_smoke.py "$IMAGE"
+```
+
+It starts a real container with mounted YAML and live WAL storage and checks non-root execution, denied writes, and Published Query HTTP responses. Anonymous retrieval is sufficient when the GHCR package is public; no registry login or local image build is part of deployment. The checked-in Compose file pins the matching explicit `0.1.0` image tag, so upgrades and rollbacks require editing that tag deliberately.
 
 ## 2. Configure the Query API
 
@@ -211,11 +227,13 @@ If the new version fails verification:
 
 3. Verify the public HTTPS route. Retain or restore WAL and shared-memory files only through the external writer/SQLite procedures described above; application rollback never reconstructs Source Database storage.
 
-## Maintainer container verification
+## Maintainer container and release verification
 
-GitHub Actions builds the `linux/amd64` image after the Python tests and runs `tests/container_smoke.py`. The smoke test starts the real container with host-mounted YAML and a live WAL-mode Source Database, checks UID/GID `10001`, denied writes and unchanged storage, verifies one application process, and exercises initial and externally updated results through the public HTTP API.
+On ordinary pushes and pull requests, GitHub Actions builds the `linux/amd64` image after the Python tests and runs `tests/container_smoke.py`. The smoke test starts the real container with host-mounted YAML and a live WAL-mode Source Database, checks UID/GID `10001`, denied writes and unchanged storage, verifies one application process, and exercises initial and externally updated results through the public HTTP API.
 
-For a manual maintainer run on an x86_64 Docker build host (not a deployment requirement):
+A version-tag release repeats the tests and local image smoke check before GHCR publication. After the push, a separate job with no registry credentials pulls the explicit public version and repeats the artifact checks and HTTP smoke test. See [Publishing a versioned GHCR release](releasing.md) for the maintainer procedure, one-time package visibility step, and required green checks. Neither workflow deploys to a user server.
+
+For a manual maintainer build check on an x86_64 Docker build host (not a deployment requirement):
 
 ```bash
 docker build --platform linux/amd64 --tag localdb-api:container-smoke .

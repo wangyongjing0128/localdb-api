@@ -29,7 +29,9 @@ The response contains a numeric `value`, `unit` set to `percent`, and the UTC `p
 
 ## Deploy with Docker and existing Nginx
 
-See the [repeatable deployment guide](docs/deployment.md) for the pinned Linux x86_64 image, loopback-only Compose configuration, host-mounted YAML and SQLite storage, WAL permissions, health checks, upgrades, and rollback. The [Nginx snippet](docs/deployment/nginx.conf.example) integrates with an existing HTTPS server; it does not install Nginx or manage certificates.
+See the [repeatable deployment guide](docs/deployment.md) for selecting and anonymously pulling a verified version, the pinned Linux x86_64 image, loopback-only Compose configuration, host-mounted YAML and SQLite storage, WAL permissions, health checks, upgrades, and rollback. The [Nginx snippet](docs/deployment/nginx.conf.example) integrates with an existing HTTPS server; it does not install Nginx or manage certificates.
+
+Maintainers publish explicitly versioned public GHCR images with the [release guide](docs/releasing.md). Release automation tests and smoke-checks the image before and after registry publication; it never deploys to user servers.
 
 ## Configuration and Source Database safety
 
