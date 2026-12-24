@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localdb-api"
-version = "0.1.0"
+version = "0.1.1"
 description = "A public, read-only Query API for configured SQLite databases"
 requires-python = ">=3.11"
 dependencies = [
