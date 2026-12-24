@@ -1,6 +1,6 @@
 services:
   query-api:
-    image: ghcr.io/wangyongjing0128/localdb-api:0.1.0
+    image: ghcr.io/wangyongjing0128/localdb-api:0.1.1
     platform: linux/amd64
     restart: unless-stopped
     network_mode: host

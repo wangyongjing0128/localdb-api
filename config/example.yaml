@@ -11,23 +11,20 @@ runtime:
 queries:
   - id: invoice-deletion-ratio
     sql: |
+      WITH totals AS (
+          SELECT
+              COALESCE((SELECT SUM(gross_amount)
+                        FROM invoice
+                        WHERE report_date >= strftime('%Y-%m-01', 'now')
+                          AND report_date < strftime('%Y-%m-01', 'now', 'start of month', '+1 month')), 0) AS valid_amount,
+              COALESCE((SELECT SUM(gross_amount)
+                        FROM invoice2
+                        WHERE report_date >= strftime('%Y-%m-01', 'now')
+                          AND report_date < strftime('%Y-%m-01', 'now', 'start of month', '+1 month')), 0) AS deleted_amount
+      )
       SELECT
           CASE
-              WHEN (SELECT COALESCE(SUM(gross_amount), 0)
-                    FROM invoice
-                    WHERE substr(report_date, 1, 7) = strftime('%Y-%m', 'now')) +
-                   (SELECT COALESCE(SUM(gross_amount), 0)
-                    FROM invoice2
-                    WHERE substr(report_date, 1, 7) = strftime('%Y-%m', 'now')) = 0 THEN 0
-              ELSE ROUND(
-                  (SELECT COALESCE(SUM(gross_amount), 0)
-                   FROM invoice2
-                   WHERE substr(report_date, 1, 7) = strftime('%Y-%m', 'now')) * 100.0 /
-                  ((SELECT COALESCE(SUM(gross_amount), 0)
-                    FROM invoice
-                    WHERE substr(report_date, 1, 7) = strftime('%Y-%m', 'now')) +
-                   (SELECT COALESCE(SUM(gross_amount), 0)
-                    FROM invoice2
-                    WHERE substr(report_date, 1, 7) = strftime('%Y-%m', 'now'))),
-                  2)
-          END as percentage_ratio
+              WHEN valid_amount + deleted_amount = 0 THEN 0
+              ELSE ROUND(deleted_amount * 100.0 / (valid_amount + deleted_amount), 2)
+          END AS percentage_ratio
+      FROM totals

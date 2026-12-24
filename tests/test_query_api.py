@@ -354,6 +354,36 @@ def test_configuration_changes_require_a_restart(tmp_path: Path) -> None:
     assert after_restart.json()["value"] == 75.0
 
 
+def test_invoice_deletion_ratio_uses_report_date_indexes(tmp_path: Path) -> None:
+    database = tmp_path / "source.db"
+    create_invoice_database(database, valid_amounts=[75], deleted_amounts=[25])
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE INDEX idx_invoice_report_date ON invoice(report_date)"
+        )
+        connection.execute(
+            "CREATE INDEX idx_invoice2_report_date ON invoice2(report_date)"
+        )
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN "
+            f"SELECT ({INVOICE_DELETION_RATIO_SQL}) AS value, "
+            "strftime('%Y-%m', 'now') AS period"
+        ).fetchall()
+
+    descriptions = [row[3] for row in plan]
+    assert any(
+        description.startswith("SEARCH invoice USING INDEX idx_invoice_report_date")
+        for description in descriptions
+    )
+    assert any(
+        description.startswith("SEARCH invoice2 USING INDEX idx_invoice2_report_date")
+        for description in descriptions
+    )
+    assert not any(
+        description.startswith("SCAN invoice") for description in descriptions
+    )
+
+
 def test_unexpected_failure_returns_a_sanitized_500(tmp_path: Path) -> None:
     database = tmp_path / "source.db"
     config_path = tmp_path / "config.yaml"

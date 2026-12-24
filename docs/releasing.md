@@ -4,7 +4,7 @@ Releases publish one immutable-by-convention Linux x86_64 application image to G
 
 ## 1. Prepare an explicit version
 
-Use a stable semantic version `X.Y.Z`. The Git tag is `vX.Y.Z`, while the image tag is `X.Y.Z`; for example, Git tag `v0.1.0` publishes `ghcr.io/wangyongjing0128/localdb-api:0.1.0`. The workflow never publishes `latest` or moving major/minor tags.
+Use a stable semantic version `X.Y.Z`. The Git tag is `vX.Y.Z`, while the image tag is `X.Y.Z`; for example, Git tag `v0.1.1` publishes `ghcr.io/wangyongjing0128/localdb-api:0.1.1`. The workflow never publishes `latest` or moving major/minor tags.
 
 Before tagging a release:
 
@@ -39,13 +39,13 @@ Subsequent releases use the same public package. If anonymous access fails again
 
 ## 4. Independent public-pull proof
 
-From an x86_64 Docker host, clone the exact release tag and use an empty `DOCKER_CONFIG` to prove that no existing GHCR login is involved. This example verifies `0.1.0`; substitute the selected version consistently in all three places.
+From an x86_64 Docker host, clone the exact release tag and use an empty `DOCKER_CONFIG` to prove that no existing GHCR login is involved. This example verifies `0.1.1`; substitute the selected version consistently in all three places.
 
 ```bash
-git clone --depth 1 --branch v0.1.0 \
+git clone --depth 1 --branch v0.1.1 \
   https://github.com/wangyongjing0128/localdb-api.git
 cd localdb-api
-VERSION=0.1.0
+VERSION=0.1.1
 IMAGE="ghcr.io/wangyongjing0128/localdb-api:${VERSION}"
 ANONYMOUS_DOCKER_CONFIG="$(mktemp -d)"
 DOCKER_CONFIG="$ANONYMOUS_DOCKER_CONFIG" docker pull "$IMAGE"
