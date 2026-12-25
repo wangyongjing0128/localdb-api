@@ -12,4 +12,4 @@ Pass pointers to the GitHub spec and ticket, the branch, the integration baselin
 
 Implementation agents implement and verify. The parent session schedules independent Standards and Spec reviews; do not nest review agents inside implementation agents.
 
-Keep pull-request merges, repository permission changes, credentials, and production deployment as explicit human decisions.
+Pull-request merges may be performed by agents once CI checks pass (squash merge, delete the branch). Keep repository permission changes, credentials, and production deployment as explicit human decisions.
