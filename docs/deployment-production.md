@@ -14,6 +14,11 @@
 
 数据库继续由原应用管理，Query API 使用 `network_mode: host` 和 Nginx `8080` 端口。
 
+入口选择：
+
+- **新环境首次部署**：从第 1 步顺序执行。
+- **已有环境升级**：直接执行第 9 步的版本检查和升级流程。
+
 ## 1. 检查环境
 
 ```bash
@@ -298,17 +303,97 @@ systemctl reload nginx
 
 `down` 不会删除 `/TaxControlService/tcs_tomcat` 中的数据库，不要在没有备份时修改或删除该目录。
 
-## 9. 升级与回滚
+## 9. 已有环境升级与回滚
 
-1. 备份 YAML 和数据库。
-2. 在 `compose.yaml` 中设置明确的新镜像版本，不使用 `latest`。
-3. 执行：
-   ```bash
-   docker compose pull
-   docker compose up -d
-   ```
-4. 重复第 7 步验收。
-5. 失败时改回旧版本并再次执行 `docker compose up -d`。
+### 9.1 检查当前版本
+
+```bash
+docker inspect -f 'version: {{index .Config.Labels "org.opencontainers.image.version"}}' localdb-api-query-api-1
+
+docker inspect -f 'revision: {{index .Config.Labels "org.opencontainers.image.revision"}}' localdb-api-query-api-1
+
+grep -nE 'WITH totals|substr\(report_date|query_timeout_seconds' \
+  /opt/localdb-api/deployment-config/config.yaml
+```
+
+判断：
+
+- 镜像为 `0.1.0`，或 SQL 含 `substr(report_date`：需要升级。
+- 镜像为 `0.1.1`、SQL 含 `WITH totals`、超时为 `30`：无需升级。
+- 其他版本：先确认目标版本，不要直接覆盖配置。
+
+### 9.2 备份并升级到 v0.1.1
+
+```bash
+cd /opt/localdb-api
+
+cp compose.yaml compose.yaml.backup.$(date +%Y%m%d%H%M%S)
+cp deployment-config/config.yaml \
+  deployment-config/config.yaml.backup.$(date +%Y%m%d%H%M%S)
+```
+
+备份数据库必须使用 SQLite 一致的备份方式，不要在 Tomcat 写入时直接复制数据库文件。
+
+下载 Candidate A 配置并恢复生产超时：
+
+```bash
+curl -fsSL \
+  https://raw.githubusercontent.com/wangyongjing0128/localdb-api/v0.1.1/config/example.yaml \
+  -o /opt/localdb-api/deployment-config/config.yaml
+
+sed -i 's/query_timeout_seconds: 2/query_timeout_seconds: 30/' \
+  /opt/localdb-api/deployment-config/config.yaml
+
+chgrp 10001 /opt/localdb-api/deployment-config/config.yaml
+chmod 0640 /opt/localdb-api/deployment-config/config.yaml
+```
+
+更新镜像并启动：
+
+```bash
+sed -i 's/localdb-api:0.1.0/localdb-api:0.1.1/' compose.yaml
+docker compose pull
+docker compose up -d
+sleep 5
+```
+
+升级不重启 Tomcat、不修改数据库。按第 2 步确认 `"bridge": "none"` 仍然生效。
+
+### 9.3 验证升级
+
+```bash
+docker inspect -f 'version: {{index .Config.Labels "org.opencontainers.image.version"}}' localdb-api-query-api-1
+
+grep -n 'WITH totals' /opt/localdb-api/deployment-config/config.yaml
+
+curl --fail --silent --show-error http://127.0.0.1:8080/healthz
+
+curl --fail --silent --show-error \
+  http://127.0.0.1:8000/api/v1/queries/invoice-deletion-ratio
+
+ip link show docker0 2>&1 || true
+```
+
+预期：
+
+- `version: 0.1.1`
+- SQL 包含 `WITH totals`
+- 健康检查和实际查询成功
+- `docker0` 不存在
+- MAC 绑定服务正常
+
+最后执行第 7 步公网验收。
+
+### 9.4 回滚
+
+恢复刚才的 `compose.yaml` 和 `config.yaml` 备份，然后执行：
+
+```bash
+docker compose up -d
+docker compose ps
+```
+
+再次检查绑定服务和 Query API。回滚不需要重启 Tomcat。
 
 ## 10. 故障速查
 
@@ -319,3 +404,64 @@ systemctl reload nginx
 | `IPv4 forwarding is disabled` | 主机网络模式不需要开启转发，不要修改内核设置 |
 | 本机正常、公网超时 | Nginx 监听、firewalld、云安全组和公网 IP |
 | 启动或查询失败 | `docker compose logs --tail=100 query-api` |
+
+## 11. 卸载部署实例
+
+卸载只移除 Query API，不影响原应用、数据库或开发仓库。
+
+### 11.1 停止并移除容器
+
+```bash
+cd /opt/localdb-api
+docker compose down
+docker ps -a
+```
+
+### 11.2 清理 Nginx
+
+CentOS：
+
+```bash
+rm -f /etc/nginx/conf.d/localdb-api.conf
+nginx -t
+systemctl reload nginx
+```
+
+Ubuntu 同时删除 `sites-available/localdb-api` 和 `sites-enabled/localdb-api`；如果部署时替换过默认站点，先恢复对应备份，再执行 `nginx -t` 和 reload。
+
+### 11.3 删除部署目录和可选镜像
+
+确认开发仓库不在 `/opt/localdb-api` 后，执行：
+
+```bash
+rm -rf /opt/localdb-api
+```
+
+如不再需要镜像，可删除：
+
+```bash
+docker image rm \
+  ghcr.io/wangyongjing0128/localdb-api:0.1.0 \
+  ghcr.io/wangyongjing0128/localdb-api:0.1.1
+```
+
+Docker Engine 和 `/etc/docker/daemon.json` 可以保留，后续开发和重新部署仍会使用。**不要删除 `/root/workspace/localdb-api` 开发仓库、`/TaxControlService/tcs_tomcat` 实时数据库、GitHub Release 或其他环境。**
+
+### 11.4 清理防火墙和公网入口
+
+CentOS 如不再需要 Query API 公网入口：
+
+```bash
+firewall-cmd --permanent --remove-port=8080/tcp
+firewall-cmd --reload
+firewall-cmd --list-ports
+```
+
+在云安全组中只删除为该实例添加的 TCP 8080 入方向规则，保留其他来源和其他端口规则。如果其他服务仍使用 `8080`，不要删除该端口规则。
+
+### 11.5 卸载后检查
+
+- `docker ps -a` 中没有 `localdb-api-query-api-1`。
+- `docker images` 中不再有需要清理的 LocalDB API 镜像。
+- `ss -ltnp '( sport = :8080 )'` 不再显示本实例监听。
+- 开发仓库、实时数据库和 MAC 绑定服务均正常。

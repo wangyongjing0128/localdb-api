@@ -249,3 +249,35 @@ sqlite3.OperationalError: unable to open database file
 - 查询接口允许匿名访问，不提供数据库文件下载。
 
 当前使用 **HTTP**。本次配置适用于测试和模拟生产部署；正式生产环境建议配置域名与 HTTPS，避免明文传输。
+
+## 10. 本机卸载记录（2026-12-24）
+
+本机已改为纯开发环境，已完成以下清理：
+
+- 执行 `docker compose down`，移除本机 Query API 容器。
+- 删除本机 `ghcr.io/wangyongjing0128/localdb-api:0.1.0` 镜像。
+- 删除 `sites-available/localdb-api` 和 `sites-enabled/localdb-api`。
+- 使用 `default.backup.20261221171915` 恢复 Nginx 默认站点，`nginx -t` 和 reload 均成功。
+- 删除 `/opt/localdb-api` 部署目录。
+- 确认 `/root/workspace/localdb-api` 开发仓库仍存在。
+
+未清理且必须保留：开发仓库、GitHub Issues/PR/Release、GHCR 镜像和其他测试或生产环境。
+
+本机 UFW 为 `inactive`，无需修改本机防火墙。仅为本机测试添加的 `0.0.0.0/0 → TCP 8080` 云安全组入方向规则已由用户删除，其他来源和其他端口规则保留。
+
+## 11. Docker Engine 卸载记录
+
+确认 GitHub Actions 已覆盖 Python 测试、Ruff、mypy、Compose 校验、镜像构建、容器冒烟、GHCR 发布和匿名拉取后，本机不再需要 Docker Engine。
+
+卸载前已确认：没有容器、镜像、卷或构建缓存，Docker API 未监听公网端口。
+
+执行了以下清理：
+
+- 停止并禁用 `docker`、`docker.socket` 和 `containerd`。
+- 使用 `apt remove` 移除 `docker.io`、`docker-compose-v2`、`containerd` 和 `runc`，释放约 344 MB。
+- 自动移除不再需要的依赖。
+- 删除残留的 `docker0`、`/var/lib/docker` 和 `/etc/docker`。
+- 确认 `docker` 命令已移除，相关服务为 `inactive`，`docker0` 不存在。
+- 确认 `/root/workspace/localdb-api` 开发仓库仍存在。
+
+后续本机只承担源码开发职责，构建、测试、镜像和发布验证统一使用 GitHub Actions。
